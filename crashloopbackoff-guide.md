@@ -960,5 +960,572 @@ main() {
   esac
 }
 
-main "$@"
+
+----------------------------------
+# Production Scenarios That Cause CrashLoopBackOff
+
+A pod enters **CrashLoopBackOff** when its container repeatedly crashes after starting, and Kubernetes keeps restarting it with an increasing delay (exponential backoff).
+
+Below are the most common production scenarios that lead to CrashLoopBackOff.
+
+---
+
+# 1. Application Startup Failure (Most Common)
+
+The application starts but encounters an unrecoverable error during initialization and exits.
+
+### Examples
+
+- Programming bug
+- Unhandled exception
+- Invalid startup arguments
+- Missing configuration
+- Failed initialization logic
+
+Example logs:
+
+```text
+Starting Banking API...
+Loading configuration...
+Unhandled Exception: NullReferenceException
+Application terminated
+```
+
+Result:
+
+```text
+Container exits with code 1
+↓
+Kubernetes restarts it
+↓
+CrashLoopBackOff
+```
+
+---
+
+# 2. Database Connection Failure
+
+Many applications require a database during startup.
+
+If the database is unavailable or credentials are incorrect, the application exits.
+
+### Examples
+
+- PostgreSQL is down
+- MySQL service unavailable
+- Wrong hostname
+- Wrong username/password
+- Database port blocked
+
+Example:
+
+```text
+Connecting to PostgreSQL...
+Connection refused
+Application exiting...
+```
+
+---
+
+# 3. Missing or Incorrect Secrets
+
+Applications often read passwords, API keys, and certificates from Kubernetes Secrets.
+
+If the Secret is missing or contains incorrect values, the application may fail immediately.
+
+Example:
+
+```yaml
+env:
+- name: DB_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: postgres-secret
+      key: password
+```
+
+If the Secret is deleted:
+
+```text
+Secret "postgres-secret" not found
+```
+
+Application exits.
+
+---
+
+# 4. Missing or Incorrect ConfigMap
+
+Applications frequently load configuration from ConfigMaps.
+
+Example:
+
+```yaml
+LOG_LEVEL=INFO
+API_URL=https://payment-service
+```
+
+If a required configuration is missing:
+
+```text
+Missing property:
+PAYMENT_API_URL
+```
+
+Application terminates.
+
+---
+
+# 5. Incorrect Environment Variables
+
+An application expects certain environment variables during startup.
+
+Example:
+
+```text
+JAVA_HOME not set
+```
+
+or
+
+```text
+Required variable:
+REDIS_HOST missing
+```
+
+Application exits immediately.
+
+---
+
+# 6. OOMKilled (Out of Memory)
+
+One of the most common production issues.
+
+The container exceeds its memory limit.
+
+Example:
+
+```yaml
+resources:
+  limits:
+    memory: 256Mi
+```
+
+Application requires:
+
+```text
+700Mi
+```
+
+Linux kills the process.
+
+Pod status:
+
+```text
+Reason: OOMKilled
+Exit Code: 137
+```
+
+Kubernetes restarts the container repeatedly.
+
+---
+
+# 7. Invalid Image or Application Version
+
+A new deployment introduces a faulty image.
+
+Examples
+
+- Corrupted image
+- Wrong image tag
+- Incompatible application version
+- Missing application files
+
+Example:
+
+```text
+Starting application...
+Required library not found
+```
+
+Application exits.
+
+---
+
+# 8. Application Bug After Deployment
+
+A software defect introduced in a new release causes startup failure.
+
+Example:
+
+```text
+Version 2.3 deployed
+```
+
+New code:
+
+```java
+config.get("database.url")
+```
+
+Configuration:
+
+```text
+database.url missing
+```
+
+Result:
+
+```text
+NullPointerException
+```
+
+Application crashes.
+
+---
+
+# 9. Failed Dependency
+
+The application depends on another service.
+
+Examples
+
+- Kafka unavailable
+- Redis unavailable
+- RabbitMQ unavailable
+- Elasticsearch unavailable
+- External REST API unavailable
+
+Logs:
+
+```text
+Connecting to Kafka...
+Connection timeout
+Exiting...
+```
+
+Application terminates.
+
+---
+
+# 10. Certificate or TLS Problems
+
+Applications requiring TLS may fail if certificates are invalid.
+
+Examples
+
+- Expired certificate
+- Missing certificate
+- Wrong certificate path
+- Invalid CA bundle
+
+Example:
+
+```text
+TLS handshake failed
+```
+
+Application exits.
+
+---
+
+# 11. File or Volume Mount Problems
+
+The application expects files that are not present.
+
+Examples
+
+- Missing configuration file
+- Missing certificate
+- Persistent Volume not mounted
+
+Logs:
+
+```text
+Cannot find:
+/etc/config/application.yaml
+```
+
+Application exits.
+
+---
+
+# 12. Permission Issues
+
+The container does not have permission to access required files.
+
+Examples
+
+- Read-only filesystem
+- Incorrect file ownership
+- SecurityContext restrictions
+
+Logs:
+
+```text
+Permission denied:
+/var/log/application.log
+```
+
+Application exits.
+
+---
+
+# 13. Incorrect Liveness Probe
+
+A very common Kubernetes configuration issue.
+
+Example:
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /health
+    port: 8080
+  initialDelaySeconds: 5
+```
+
+Application startup time:
+
+```text
+60 seconds
+```
+
+Kubernetes checks after only 5 seconds.
+
+Health check fails.
+
+Kubernetes kills the container.
+
+It restarts and repeats the cycle.
+
+---
+
+# 14. Startup Probe Misconfiguration
+
+Startup probes prevent liveness checks until the application finishes initializing.
+
+If configured incorrectly, Kubernetes kills the application before it becomes ready.
+
+Example:
+
+```yaml
+startupProbe:
+  failureThreshold: 3
+  periodSeconds: 5
+```
+
+Application needs:
+
+```text
+45 seconds
+```
+
+Probe fails.
+
+Container restarts continuously.
+
+---
+
+# 15. Wrong Command or Entrypoint
+
+Deployment specifies an incorrect startup command.
+
+Example:
+
+```yaml
+command:
+- start-app
+```
+
+Actual executable:
+
+```text
+/start.sh
+```
+
+Logs:
+
+```text
+exec: start-app: not found
+```
+
+Container exits immediately.
+
+---
+
+# 16. License Validation Failure
+
+Enterprise software may require a valid license.
+
+Examples
+
+- Expired license
+- Invalid license
+- Missing license server
+
+Logs:
+
+```text
+License validation failed
+```
+
+Application exits.
+
+---
+
+# 17. Port Already in Use
+
+The application cannot bind to the required port.
+
+Example:
+
+```text
+Error:
+Address already in use
+```
+
+Application terminates.
+
+---
+
+# 18. Storage Issues
+
+Applications requiring persistent storage may fail.
+
+Examples
+
+- Disk full
+- Persistent Volume unavailable
+- Read-only filesystem
+
+Logs:
+
+```text
+No space left on device
+```
+
+Application exits.
+
+---
+
+# 19. Security Policy Violations
+
+Security restrictions prevent the application from starting.
+
+Examples
+
+- Pod Security Admission
+- SELinux restrictions
+- AppArmor profile
+- Seccomp profile
+
+Logs:
+
+```text
+Operation not permitted
+```
+
+Application exits.
+
+---
+
+# 20. Manual or Accidental Configuration Changes
+
+Human errors frequently cause CrashLoopBackOff.
+
+Examples
+
+- Wrong ConfigMap
+- Wrong Secret
+- Wrong image tag
+- Incorrect Helm values
+- Incorrect resource limits
+
+Application starts with invalid configuration and crashes repeatedly.
+
+---
+
+# Summary Table
+
+| Scenario | Typical Exit Reason |
+|----------|---------------------|
+| Application bug | Exit Code 1 |
+| Missing Secret | Configuration error |
+| Missing ConfigMap | Configuration error |
+| Database unavailable | Connection failure |
+| Dependency unavailable | Connection timeout |
+| OOMKilled | Exit Code 137 |
+| Invalid image | Startup failure |
+| Wrong command | Executable not found |
+| Wrong environment variables | Initialization failure |
+| Liveness probe failure | Container killed by Kubernetes |
+| Startup probe failure | Container killed during startup |
+| Permission issue | Permission denied |
+| Volume mount failure | Missing files |
+| TLS/Certificate issue | TLS handshake failure |
+| License validation failure | License error |
+| Storage full | No space left on device |
+| Security policy violation | Operation not permitted |
+| Port conflict | Address already in use |
+| Manual configuration mistake | Various startup failures |
+
+---
+
+# Which Scenarios Can Be Automatically Remediated?
+
+| Scenario | Can Automation Fix It? | Example Remediation |
+|----------|------------------------|---------------------|
+| OOMKilled | ✅ Yes | Increase memory limits |
+| Wrong liveness probe | ✅ Yes | Increase initial delay or timeout |
+| Wrong startup probe | ✅ Yes | Adjust probe configuration |
+| Failed pod due to transient issue | ✅ Yes | Restart pod |
+| Image pull issue (temporary) | ✅ Sometimes | Retry deployment |
+| Storage temporarily unavailable | ✅ Sometimes | Restart after storage recovery |
+| Missing Secret | ❌ Usually No | Requires creating or restoring the Secret |
+| Missing ConfigMap | ❌ Usually No | Requires configuration changes |
+| Database unavailable | ❌ No | Restore database connectivity |
+| Application bug | ❌ No | Fix and redeploy the application |
+| Wrong application code | ❌ No | New application release required |
+| License expired | ❌ No | Renew or replace the license |
+| Invalid certificate | ❌ No | Replace or renew the certificate |
+
+---
+
+## In Your IBM Instana + RCA Remediation Agent Setup
+
+A typical automated workflow would look like this:
+
+```text
+Pod enters CrashLoopBackOff
+        │
+        ▼
+Instana detects repeated restarts
+        │
+        ▼
+RCA Agent gathers:
+  • kubectl describe pod
+  • kubectl logs --previous
+  • kubectl get events
+        │
+        ▼
+Determine root cause
+        │
+        ├── OOMKilled
+        │      └── Increase memory → Restart Pod
+        │
+        ├── Probe Misconfiguration
+        │      └── Update probe settings → Restart Pod
+        │
+        ├── Application Exit Code 1
+        │      └── Recommend developer investigation
+        │
+        ├── Missing Secret/ConfigMap
+        │      └── Recommend restoring configuration
+        │
+        └── Dependency Failure
+               └── Recommend checking dependent services
+```
+
+In production, **OOMKilled**, **application startup failures**, **configuration issues (Secrets/ConfigMaps)**, **dependency failures**, and **probe misconfigurations** account for the vast majority of CrashLoopBackOff incidents.
 ```
