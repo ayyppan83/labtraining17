@@ -1,0 +1,759 @@
+# CrashLoopBackOff: Triggering, Testing, and Production Scenarios
+
+CrashLoopBackOff happens when a pod's container repeatedly crashes and Kubernetes keeps restarting it with exponential backoff. Here are several reliable ways to trigger it deliberately, useful for testing alerting, monitoring, or just learning how Kubernetes handles failures.
+
+## Method 1: Container exits immediately (simplest)
+
+Create a pod whose command exits right away with a non-zero code.
+
+**Step 1** — Create the manifest:
+```bash
+cat <<EOF > crashloop-exit.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: crashloop-exit
+spec:
+  containers:
+  - name: crasher
+    image: busybox
+    command: ["sh", "-c", "echo Crashing now; exit 1"]
+  restartPolicy: Always
+EOF
+```
+
+**Step 2** — Apply it:
+```bash
+kubectl apply -f crashloop-exit.yaml
+```
+
+**Step 3** — Watch the status transition (Running → Error → CrashLoopBackOff):
+```bash
+kubectl get pod crashloop-exit -w
+```
+
+**Step 4** — Check the reason and backoff timing:
+```bash
+kubectl describe pod crashloop-exit
+```
+Look for `State: Waiting`, `Reason: CrashLoopBackOff`, and the `Last State: Terminated, Reason: Error`.
+
+## Method 2: OOMKilled (memory limit crash)
+
+Force the container to exceed its memory limit.
+
+**Step 1**:
+```bash
+cat <<EOF > crashloop-oom.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: crashloop-oom
+spec:
+  containers:
+  - name: oom-crasher
+    image: polinux/stress
+    resources:
+      limits:
+        memory: "20Mi"
+    command: ["stress", "--vm", "1", "--vm-bytes", "100M", "--vm-hang", "1"]
+  restartPolicy: Always
+EOF
+```
+
+**Step 2**:
+```bash
+kubectl apply -f crashloop-oom.yaml
+```
+
+**Step 3**:
+```bash
+kubectl get pod crashloop-oom -w
+```
+Look for `OOMKilled` in the `Reason` field once it starts looping.
+
+## Method 3: Failing liveness probe
+
+The app runs fine but the liveness probe fails, so kubelet kills and restarts it repeatedly.
+
+**Step 1**:
+```bash
+cat <<EOF > crashloop-liveness.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: crashloop-liveness
+spec:
+  containers:
+  - name: bad-liveness
+    image: busybox
+    command: ["sh", "-c", "sleep 3600"]
+    livenessProbe:
+      exec:
+        command: ["cat", "/nonexistent-file"]
+      initialDelaySeconds: 2
+      periodSeconds: 3
+  restartPolicy: Always
+EOF
+```
+
+**Step 2**:
+```bash
+kubectl apply -f crashloop-liveness.yaml
+```
+
+**Step 3**:
+```bash
+kubectl get pod crashloop-liveness -w
+```
+
+## Method 4: Bad image / missing dependency causing app crash
+
+Use an image whose entrypoint depends on something that doesn't exist (e.g., wrong env var, missing config file).
+
+**Step 1**:
+```bash
+cat <<EOF > crashloop-config.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: crashloop-config
+spec:
+  containers:
+  - name: config-crasher
+    image: nginx
+    command: ["sh", "-c", "cat /etc/does-not-exist/config.conf"]
+  restartPolicy: Always
+EOF
+```
+
+**Step 2**:
+```bash
+kubectl apply -f crashloop-config.yaml
+```
+
+**Step 3**:
+```bash
+kubectl get pod crashloop-config -w
+```
+
+## General debugging commands (use on any of the above)
+
+```bash
+# See restart count and current state
+kubectl get pod <pod-name>
+
+# Full details including events and exit codes
+kubectl describe pod <pod-name>
+
+# Logs from the current crashing container
+kubectl logs <pod-name>
+
+# Logs from the PREVIOUS crashed instance (most useful)
+kubectl logs <pod-name> --previous
+
+# Watch events in real time
+kubectl get events --field-selector involvedObject.name=<pod-name> --watch
+```
+
+## Cleanup after testing
+
+```bash
+kubectl delete pod crashloop-exit crashloop-oom crashloop-liveness crashloop-config
+```
+
+**Notes:**
+- CrashLoopBackOff itself isn't an error state Kubernetes "throws" — it's the backoff behavior once a container fails repeatedly (exponential delay: 10s, 20s, 40s... up to 5 min).
+- `restartPolicy: Always` (the default) is required for this loop to happen — `Never` or `OnFailure` behave differently.
+- Method 1 is the fastest and most predictable for testing scripts/alerts; Method 3 is best if you want to simulate a "healthy app, bad probe config" scenario, which is a very common real-world cause.
+
+---
+
+# Production Scenarios That Cause CrashLoopBackOff
+
+Here's a breakdown of realistic production scenarios that lead to CrashLoopBackOff, and what actually happens downstream when it occurs in a live environment.
+
+## Common root causes in production
+
+**1. Bad deployment / bad image push**
+A new image version has a bug (missing dependency, broken startup script, wrong entrypoint) and gets rolled out via CI/CD. All new pods crash immediately after rollout.
+*Real impact:* If `maxUnavailable` isn't configured carefully, the rollout can take down healthy pods before the bad ones are caught, causing a partial or full outage.
+
+**2. Missing or changed ConfigMap/Secret**
+An app expects a config file, env var, or secret (DB password, API key) that was deleted, renamed, or not yet propagated after a change.
+*Real impact:* Sudden mass crash across all replicas of a service if the ConfigMap/Secret was shared cluster-wide or namespace-wide.
+
+**3. Database or downstream dependency unreachable**
+App has a hard dependency check on startup (DB connection, cache, message queue) and exits if it can't connect within a timeout.
+*Real impact:* One failing dependency (e.g., RDS failover, network policy change, DNS issue) cascades into CrashLoopBackOff across every service that depends on it — looks like a full outage even though only one dependency failed.
+
+**4. Resource limits too low → OOMKilled loop**
+Memory limit set too conservatively, or a real memory leak in the app, causes the container to hit its limit under load and get OOMKilled repeatedly.
+*Real impact:* Often only shows up during peak traffic or a specific batch job, so it "works in staging" and crashes in prod under real load.
+
+**5. Liveness probe misconfiguration**
+Probe timeout/threshold too aggressive for a slow-starting app (e.g., JVM apps with long GC pauses or big cache warm-up).
+*Real impact:* App is actually healthy but kubelet kills it before it finishes starting — classic case of "prod pods keep restarting but logs look fine."
+
+**6. Node-level resource pressure**
+Node is under CPU/memory pressure from noisy-neighbor pods; kubelet starts throttling/evicting, and dependent pods can't get scheduled resources reliably.
+*Real impact:* CrashLoopBackOff appears only on certain nodes, making it look pod-specific when it's actually a node/cluster capacity issue.
+
+**7. Permission or security context issues**
+New PodSecurityPolicy/PSA rule, a changed ServiceAccount, or missing RBAC permissions causes the app to fail auth calls or filesystem writes on startup.
+*Real impact:* Usually appears right after a cluster upgrade or security policy rollout — every pod using that ServiceAccount fails simultaneously.
+
+**8. Persistent Volume issues**
+PVC fails to mount, is full, or has stale lock files from a previous crash; app can't start without writable storage.
+*Real impact:* StatefulSets are especially vulnerable here — a single stuck volume can block the entire pod from ever starting, and restarts don't fix it because the underlying volume problem persists.
+
+## What actually happens once it's in prod
+
+- **Service degradation/outage** — if a Deployment loses too many healthy replicas at once, the Service has fewer (or zero) endpoints to route traffic to, causing 502/503s at the load balancer or ingress.
+- **Cascading failures** — dependent microservices start timing out waiting on the crashing service, and retries/queues back up (thundering herd against the DB once pods finally recover).
+- **HPA thrashing** — if CPU/memory metrics spike right before the crash, the Horizontal Pod Autoscaler may try to scale up, spinning up *more* crashing pods rather than helping.
+- **Alert storms** — CrashLoopBackOff triggers cascading alerts (pod restarts, error rate, latency, node pressure) all at once, making root cause harder to isolate under pressure.
+- **Rollback race conditions** — if a bad rollout is the cause, `kubectl rollout undo` needs to actually complete before the ReplicaSet stabilizes; if the previous ReplicaSet was scaled to 0 or garbage collected, rollback can fail too.
+- **Increasing restart delay hides the real problem** — because of exponential backoff (up to 5 min), the pod may look "stuck" for a while even after the underlying issue (e.g., a bad secret) is fixed, confusing on-call engineers into thinking the fix didn't work.
+
+## What to check first during an actual incident
+
+```bash
+# Get the exact reason and last exit code
+kubectl describe pod <pod> | grep -A5 "Last State"
+
+# Get logs from the crashed instance, not the new one
+kubectl logs <pod> --previous
+
+# Check if it's isolated to one node
+kubectl get pods -o wide | grep CrashLoopBackOff
+
+# Check recent changes to config/secrets that pod depends on
+kubectl rollout history deployment/<name>
+```
+
+The single most useful habit in prod: **always check `--previous` logs first** — the current container may be too new to have logged anything useful, but the one that just died usually has the real error.
+
+---
+
+# Test Suite: Scripts for All 8 Production Scenarios
+
+A full test suite was built covering all 8 scenarios: 8 YAML manifests plus a `run-tests.sh` runner script plus a README.
+
+## Structure
+
+```
+crashloop-scenarios/
+├── run-tests.sh              # main runner
+├── manifests/
+│   ├── 01-bad-image-rollout.yaml
+│   ├── 02-missing-config-secret.yaml
+│   ├── 03-dependency-unreachable.yaml
+│   ├── 04-oomkilled.yaml
+│   ├── 05-bad-liveness-probe.yaml
+│   ├── 06-node-resource-pressure.yaml
+│   ├── 07-permission-security-context.yaml
+│   └── 08-pvc-issues.yaml
+└── README.md
+```
+
+## Quick start (test cluster only — not prod)
+
+```bash
+chmod +x run-tests.sh
+./run-tests.sh list
+./run-tests.sh run 4        # e.g. run the OOMKilled scenario
+./run-tests.sh clean 4      # tear it down
+./run-tests.sh run all      # run everything sequentially
+```
+
+Each run creates resources in a `crashloop-test` namespace, waits ~45s for the crash loop to kick in, then automatically shows `kubectl get pods`, the `describe` state/reason, and `--previous` logs — the same diagnostic flow used on a real incident.
+
+## Notes on running it
+
+- **Scenario 4** (OOM) and **Scenario 6** (node pressure) genuinely consume CPU/memory — fine on a kind/minikube box, not something to point at a shared cluster.
+- **Scenario 6** is the least deterministic one; it depends on your node size, so you may need to bump `--cpu`/`--vm-bytes` in that manifest if it doesn't trigger pressure on a bigger node.
+- **Scenario 8** needs its `storageClassName` adjusted to whatever StorageClass actually exists in your cluster (`kubectl get sc`).
+
+## Manifest 1: Bad image rollout
+
+```yaml
+# Scenario 1: Bad deployment / bad image push
+# Simulates a CI/CD pipeline pushing an image whose entrypoint is broken.
+# All new replicas crash right after rollout.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scenario1-bad-rollout
+  labels:
+    scenario: bad-image-rollout
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: scenario1
+  template:
+    metadata:
+      labels:
+        app: scenario1
+    spec:
+      containers:
+      - name: app
+        image: busybox
+        # Simulates a broken entrypoint shipped in a bad release
+        command: ["sh", "-c", "echo 'Starting app v2.1.0...'; echo 'FATAL: undefined symbol in libapp.so'; exit 127"]
+      restartPolicy: Always
+---
+# To simulate the "previous good version" for a rollback test, apply this
+# AFTER scenario1, then run: kubectl rollout undo deployment/scenario1-bad-rollout
+```
+
+## Manifest 2: Missing ConfigMap/Secret
+
+```yaml
+# Scenario 2: Missing or changed ConfigMap/Secret
+# App expects a config file/env var that isn't there (deleted, renamed,
+# not yet propagated). Simulates a config that gets deleted mid-flight.
+
+# Step A: this ConfigMap exists first, pod starts healthy
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scenario2-app-config
+data:
+  APP_MODE: "production"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scenario2-missing-config
+  labels:
+    scenario: missing-config
+spec:
+  containers:
+  - name: app
+    image: busybox
+    command: ["sh", "-c", "echo Booting; echo APP_MODE=$APP_MODE; sleep 3600"]
+    envFrom:
+    - configMapRef:
+        name: scenario2-app-config
+  restartPolicy: Always
+
+# Test flow (see run-tests.sh scenario2 function):
+#   1. kubectl apply -f this file        -> pod runs fine
+#   2. kubectl delete configmap scenario2-app-config
+#   3. kubectl delete pod scenario2-missing-config   (force a restart to pick up missing config)
+#   4. kubectl apply -f this file again WITHOUT the ConfigMap section
+#      -> pod fails CreateContainerConfigError / crashes on missing env
+```
+
+## Manifest 3: Downstream dependency unreachable
+
+```yaml
+# Scenario 3: Database / downstream dependency unreachable
+# App does a hard connection check on startup and exits if it can't connect.
+# Points at a service that does not exist to simulate DB/queue being down.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scenario3-dep-unreachable
+  labels:
+    scenario: dependency-unreachable
+spec:
+  containers:
+  - name: app
+    image: busybox
+    command:
+    - sh
+    - -c
+    - |
+      echo "Connecting to database at db.prod.svc.cluster.local:5432..."
+      wget -q -T 3 -O- http://db-does-not-exist.default.svc.cluster.local:5432 || {
+        echo "FATAL: could not connect to database after timeout";
+        exit 1;
+      }
+  restartPolicy: Always
+```
+
+## Manifest 4: OOMKilled
+
+```yaml
+# Scenario 4: Resource limits too low -> OOMKilled loop
+# Memory limit set too conservatively for the workload; container is
+# killed by the kernel OOM killer once it exceeds the cgroup limit.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scenario4-oomkilled
+  labels:
+    scenario: oomkilled
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: scenario4
+  template:
+    metadata:
+      labels:
+        app: scenario4
+    spec:
+      containers:
+      - name: memory-hog
+        image: polinux/stress
+        resources:
+          requests:
+            memory: "10Mi"
+          limits:
+            memory: "20Mi"   # deliberately too low
+        command: ["stress", "--vm", "1", "--vm-bytes", "100M", "--vm-hang", "1"]
+      restartPolicy: Always
+```
+
+## Manifest 5: Bad liveness probe
+
+```yaml
+# Scenario 5: Liveness probe misconfiguration
+# App is actually healthy but starts slowly (simulated with a sleep before
+# the ready marker file is created). Probe fires before app is ready and
+# kubelet kills a perfectly fine container, forever.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scenario5-bad-liveness
+  labels:
+    scenario: bad-liveness-probe
+spec:
+  containers:
+  - name: slow-start-app
+    image: busybox
+    command:
+    - sh
+    - -c
+    - |
+      echo "Simulating slow JVM-style startup (warm-up = 30s)..."
+      sleep 30
+      touch /tmp/ready
+      echo "App is now healthy, serving forever"
+      sleep 3600
+    livenessProbe:
+      exec:
+        command: ["cat", "/tmp/ready"]
+      initialDelaySeconds: 5   # far too short for a 30s startup
+      periodSeconds: 5
+      failureThreshold: 1
+  restartPolicy: Always
+```
+
+## Manifest 6: Node-level resource pressure
+
+```yaml
+# Scenario 6: Node-level resource pressure
+# A noisy-neighbor deployment consumes most of a node's CPU/memory so that
+# other pods scheduled there get starved/evicted. Requires a multi-pod
+# node or a small kind/minikube node to see the effect clearly.
+#
+# Note: true node pressure is easiest to reproduce on a small cluster
+# (e.g. kind/minikube with 1-2 CPUs). On large prod-sized nodes you may
+# need to raise vm-bytes / cpu workers to actually trigger pressure.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scenario6-noisy-neighbor
+  labels:
+    scenario: node-resource-pressure
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scenario6-hog
+  template:
+    metadata:
+      labels:
+        app: scenario6-hog
+    spec:
+      containers:
+      - name: resource-hog
+        image: polinux/stress
+        # No limits set on purpose -- consumes as much of the node as it can
+        command: ["stress", "--cpu", "4", "--vm", "2", "--vm-bytes", "512M"]
+---
+# The victim pod: modest requests, gets starved/evicted when the node
+# runs low on allocatable resources.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scenario6-victim
+  labels:
+    scenario: node-resource-pressure
+spec:
+  containers:
+  - name: app
+    image: busybox
+    command: ["sh", "-c", "sleep 3600"]
+    resources:
+      requests:
+        cpu: "250m"
+        memory: "128Mi"
+  restartPolicy: Always
+```
+
+## Manifest 7: Permission / security context issues
+
+```yaml
+# Scenario 7: Permission / security context issues
+# Simulates a cluster-wide PodSecurity/PSP rule change: container is forced
+# to run as non-root and with a read-only root filesystem, but the app
+# tries to write to a path it no longer has permission for.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scenario7-permission-denied
+  labels:
+    scenario: permission-security-context
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+  containers:
+  - name: app
+    image: busybox
+    command:
+    - sh
+    - -c
+    - |
+      echo "Starting app, writing PID file to /var/run/app.pid..."
+      echo $$ > /var/run/app.pid || { echo "FATAL: permission denied writing to /var/run"; exit 1; }
+      sleep 3600
+    securityContext:
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+  restartPolicy: Always
+```
+
+## Manifest 8: Persistent Volume issues
+
+```yaml
+# Scenario 8: Persistent Volume issues
+# Simulates an app that requires a writable volume, but the PVC is mounted
+# read-only (e.g. misconfigured StorageClass / accessMode), so the app
+# fails on startup trying to write its data/lock file.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: scenario8-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Mi
+  storageClassName: standard   # change to match your cluster's default SC
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scenario8-pvc-issue
+  labels:
+    scenario: pvc-issues
+spec:
+  containers:
+  - name: app
+    image: busybox
+    command:
+    - sh
+    - -c
+    - |
+      echo "Writing startup lock file to /data/app.lock..."
+      echo locked > /data/app.lock || { echo "FATAL: cannot write to volume (read-only or full)"; exit 1; }
+      sleep 3600
+    volumeMounts:
+    - name: data
+      mountPath: /data
+      readOnly: true   # deliberately mounted read-only -> write fails
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: scenario8-pvc
+  restartPolicy: Always
+```
+
+## Runner script: run-tests.sh
+
+```bash
+#!/usr/bin/env bash
+# ==============================================================================
+# CrashLoopBackOff Scenario Test Suite
+# ------------------------------------------------------------------------------
+# Applies each of the 8 production CrashLoopBackOff scenarios one at a time,
+# waits, shows you the pod state / describe / events, then lets you clean up.
+#
+# Usage:
+#   ./run-tests.sh list                # show all scenarios
+#   ./run-tests.sh run <1-8|all>       # run one scenario or all sequentially
+#   ./run-tests.sh clean <1-8|all>     # delete resources for a scenario
+#
+# Requires: kubectl configured against a test cluster (kind/minikube/etc).
+# DO NOT run against a real production cluster.
+# ==============================================================================
+
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/manifests"
+NAMESPACE="crashloop-test"
+
+ensure_namespace() {
+  kubectl get ns "$NAMESPACE" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE"
+}
+
+wait_and_observe() {
+  local label_selector=$1
+  echo ">>> Waiting 45s for pods to start crash-looping..."
+  sleep 45
+  echo
+  echo "=== kubectl get pods ==="
+  kubectl -n "$NAMESPACE" get pods -l "$label_selector" -o wide
+  echo
+  echo "=== kubectl describe (first matching pod) ==="
+  POD=$(kubectl -n "$NAMESPACE" get pods -l "$label_selector" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+  if [ -n "${POD:-}" ]; then
+    kubectl -n "$NAMESPACE" describe pod "$POD" | grep -A 10 -E "State:|Last State:|Reason:|Events:"
+    echo
+    echo "=== Previous container logs (kubectl logs --previous) ==="
+    kubectl -n "$NAMESPACE" logs "$POD" --previous 2>/dev/null || echo "(no previous logs yet, container may still be on first attempt)"
+  fi
+}
+
+scenario1() {
+  echo "### Scenario 1: Bad deployment / bad image push ###"
+  kubectl -n "$NAMESPACE" apply -f "$DIR/01-bad-image-rollout.yaml"
+  wait_and_observe "app=scenario1"
+  echo
+  echo "Try a rollback with: kubectl -n $NAMESPACE rollout undo deployment/scenario1-bad-rollout"
+}
+
+scenario2() {
+  echo "### Scenario 2: Missing/changed ConfigMap ###"
+  kubectl -n "$NAMESPACE" apply -f "$DIR/02-missing-config-secret.yaml"
+  echo ">>> Pod should be healthy now. Sleeping 10s..."
+  sleep 10
+  kubectl -n "$NAMESPACE" get pod scenario2-missing-config
+  echo ">>> Deleting the ConfigMap to simulate it disappearing..."
+  kubectl -n "$NAMESPACE" delete configmap scenario2-app-config
+  echo ">>> Forcing a pod restart so it re-reads config on next start..."
+  kubectl -n "$NAMESPACE" delete pod scenario2-missing-config --wait=false
+  sleep 5
+  kubectl -n "$NAMESPACE" run scenario2-missing-config --image=busybox --restart=Always \
+    --command -- sh -c "echo Booting; echo APP_MODE=\$APP_MODE; sleep 3600" \
+    --overrides='{"spec":{"containers":[{"name":"scenario2-missing-config","image":"busybox","command":["sh","-c","echo Booting; test -n \"$APP_MODE\" || (echo FATAL: APP_MODE not set && exit 1); sleep 3600"],"envFrom":[{"configMapRef":{"name":"scenario2-app-config"}}]}]}}' \
+    --dry-run=client -o yaml | kubectl -n "$NAMESPACE" apply -f - || true
+  wait_and_observe "run=scenario2-missing-config"
+}
+
+scenario3() {
+  echo "### Scenario 3: Downstream dependency unreachable ###"
+  kubectl -n "$NAMESPACE" apply -f "$DIR/03-dependency-unreachable.yaml"
+  wait_and_observe "scenario=dependency-unreachable"
+}
+
+scenario4() {
+  echo "### Scenario 4: Resource limits too low -> OOMKilled ###"
+  kubectl -n "$NAMESPACE" apply -f "$DIR/04-oomkilled.yaml"
+  wait_and_observe "app=scenario4"
+}
+
+scenario5() {
+  echo "### Scenario 5: Liveness probe misconfiguration ###"
+  kubectl -n "$NAMESPACE" apply -f "$DIR/05-bad-liveness-probe.yaml"
+  wait_and_observe "scenario=bad-liveness-probe"
+}
+
+scenario6() {
+  echo "### Scenario 6: Node-level resource pressure ###"
+  kubectl -n "$NAMESPACE" apply -f "$DIR/06-node-resource-pressure.yaml"
+  wait_and_observe "scenario=node-resource-pressure"
+  echo "Check node conditions with: kubectl describe node <node-name> | grep -A5 Conditions"
+}
+
+scenario7() {
+  echo "### Scenario 7: Permission / security context issues ###"
+  kubectl -n "$NAMESPACE" apply -f "$DIR/07-permission-security-context.yaml"
+  wait_and_observe "scenario=permission-security-context"
+}
+
+scenario8() {
+  echo "### Scenario 8: Persistent Volume issues ###"
+  kubectl -n "$NAMESPACE" apply -f "$DIR/08-pvc-issues.yaml"
+  wait_and_observe "scenario=pvc-issues"
+}
+
+run_scenario() {
+  case "$1" in
+    1) scenario1 ;;
+    2) scenario2 ;;
+    3) scenario3 ;;
+    4) scenario4 ;;
+    5) scenario5 ;;
+    6) scenario6 ;;
+    7) scenario7 ;;
+    8) scenario8 ;;
+    all)
+      for i in 1 2 3 4 5 6 7 8; do
+        run_scenario "$i"
+        echo -e "\n----------------------------------------\n"
+      done
+      ;;
+    *) echo "Unknown scenario: $1"; exit 1 ;;
+  esac
+}
+
+clean_scenario() {
+  case "$1" in
+    1) kubectl -n "$NAMESPACE" delete -f "$DIR/01-bad-image-rollout.yaml" --ignore-not-found ;;
+    2) kubectl -n "$NAMESPACE" delete pod scenario2-missing-config --ignore-not-found
+       kubectl -n "$NAMESPACE" delete configmap scenario2-app-config --ignore-not-found ;;
+    3) kubectl -n "$NAMESPACE" delete -f "$DIR/03-dependency-unreachable.yaml" --ignore-not-found ;;
+    4) kubectl -n "$NAMESPACE" delete -f "$DIR/04-oomkilled.yaml" --ignore-not-found ;;
+    5) kubectl -n "$NAMESPACE" delete -f "$DIR/05-bad-liveness-probe.yaml" --ignore-not-found ;;
+    6) kubectl -n "$NAMESPACE" delete -f "$DIR/06-node-resource-pressure.yaml" --ignore-not-found ;;
+    7) kubectl -n "$NAMESPACE" delete -f "$DIR/07-permission-security-context.yaml" --ignore-not-found ;;
+    8) kubectl -n "$NAMESPACE" delete -f "$DIR/08-pvc-issues.yaml" --ignore-not-found ;;
+    all)
+      for i in 1 2 3 4 5 6 7 8; do clean_scenario "$i"; done
+      ;;
+    *) echo "Unknown scenario: $1"; exit 1 ;;
+  esac
+}
+
+list_scenarios() {
+  cat <<EOF
+1. Bad deployment / bad image push        (01-bad-image-rollout.yaml)
+2. Missing/changed ConfigMap or Secret    (02-missing-config-secret.yaml)
+3. Downstream dependency unreachable      (03-dependency-unreachable.yaml)
+4. Resource limits too low (OOMKilled)    (04-oomkilled.yaml)
+5. Liveness probe misconfiguration        (05-bad-liveness-probe.yaml)
+6. Node-level resource pressure           (06-node-resource-pressure.yaml)
+7. Permission / security context issues  (07-permission-security-context.yaml)
+8. Persistent Volume issues               (08-pvc-issues.yaml)
+EOF
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    list) list_scenarios ;;
+    run)
+      ensure_namespace
+      run_scenario "${2:?Specify a scenario number (1-8) or 'all'}"
+      ;;
+    clean)
+      clean_scenario "${2:?Specify a scenario number (1-8) or 'all'}"
+      ;;
+    *)
+      echo "Usage: $0 {list|run <1-8|all>|clean <1-8|all>}"
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
+```
