@@ -38,6 +38,211 @@ kubectl describe pod crashloop-exit
 ```
 Look for `State: Waiting`, `Reason: CrashLoopBackOff`, and the `Last State: Terminated, Reason: Error`.
 
+<img width="957" height="351" alt="image" src="https://github.com/user-attachments/assets/bcf23872-9d87-45aa-b336-dfc5f5d31a5a" />
+# Understanding CrashLoopBackOff Behavior
+
+This is exactly how **CrashLoopBackOff** behaves. The pod status changes as Kubernetes repeatedly tries to restart the failed container.
+
+## What Happened
+
+| Time | STATUS | Explanation |
+|------|--------|-------------|
+| Initial | `Error` | The container started, executed `exit 1`, and terminated immediately. |
+| After repeated failures | `CrashLoopBackOff` | Kubernetes detected multiple consecutive failures and started applying exponential backoff before restarting the container again. |
+| Next retry | `Running` | After waiting for the backoff period, Kubernetes attempted another restart. The container is running temporarily before crashing again. |
+
+---
+
+## Why This Happens
+
+Your container is configured to run the following command:
+
+```sh
+sh -c "echo Crashing now; exit 1"
+```
+
+This command performs three actions:
+
+1. Starts the container.
+2. Prints **"Crashing now"**.
+3. Exits with status code **1**, indicating failure.
+
+Since the main process exits immediately, Kubernetes considers the container failed and restarts it according to the pod's restart policy (`Always` by default).
+
+---
+
+## Container Lifecycle
+
+```text
+Container starts
+      │
+      ▼
+Prints "Crashing now"
+      │
+      ▼
+exit 1
+      │
+      ▼
+STATUS = Error
+      │
+      ▼
+Kubernetes restarts it
+      │
+      ▼
+Fails again
+      │
+      ▼
+STATUS = CrashLoopBackOff
+      │
+      ▼
+Waits (10s → 20s → 40s → 80s ...)
+      │
+      ▼
+Attempts another restart
+      │
+      ▼
+STATUS = Running (briefly)
+      │
+      ▼
+Crashes again
+```
+
+---
+
+## What You'll Observe
+
+If you continuously watch the pod using:
+
+```bash
+kubectl get pod crashloop-exit -n test -w
+```
+
+you will typically see something similar to:
+
+```text
+NAME             READY   STATUS              RESTARTS
+crashloop-exit   1/1     Running             0
+crashloop-exit   0/1     Error               1
+crashloop-exit   0/1     CrashLoopBackOff    2
+crashloop-exit   1/1     Running             3
+crashloop-exit   0/1     Error               4
+crashloop-exit   0/1     CrashLoopBackOff    5
+```
+
+Notice that the **Restart Count** continues to increase with every failed restart.
+
+---
+
+## Understanding the Backoff
+
+Kubernetes does **not** restart the container continuously without delay.
+
+Instead, it waits progressively longer after each failure:
+
+| Failure | Approximate Wait Time |
+|----------|-----------------------|
+| 1st | 10 seconds |
+| 2nd | 20 seconds |
+| 3rd | 40 seconds |
+| 4th | 80 seconds |
+| ... | Continues increasing (up to a maximum delay) |
+
+This increasing delay is called **exponential backoff**, which is why the pod status becomes **CrashLoopBackOff**.
+
+---
+
+## Verify the Backoff Events
+
+Run:
+
+```bash
+kubectl describe pod crashloop-exit -n test
+```
+
+Look for events similar to:
+
+```text
+Warning  BackOff  kubelet  Back-off restarting failed container crasher
+```
+<img width="1310" height="262" alt="image" src="https://github.com/user-attachments/assets/38fb94f9-8fe8-487a-9483-e263635bb3de" />
+
+These events confirm that Kubernetes is delaying subsequent restart attempts because the container keeps failing.
+
+---
+
+## View the Container Logs
+
+Since the container exits immediately, use:
+
+```bash
+kubectl logs crashloop-exit -n test --previous
+```
+
+Expected output:
+
+```text
+Crashing now
+```
+
+The `--previous` option retrieves logs from the most recently terminated container instance.
+
+---
+
+# Why the Pod Status Changes
+
+Many users expect the pod to remain in **CrashLoopBackOff** continuously.
+
+In reality, Kubernetes cycles through different states:
+
+1. Waits for the backoff interval.
+2. Starts the container again.
+3. The pod briefly becomes **Running**.
+4. The container exits with code `1`.
+5. The pod becomes **Error**.
+6. Kubernetes applies another backoff.
+7. The pod returns to **CrashLoopBackOff**.
+
+Therefore, while watching the pod, you'll observe transitions like:
+
+```text
+Running
+   ↓
+Error
+   ↓
+CrashLoopBackOff
+   ↓
+Running
+   ↓
+Error
+   ↓
+CrashLoopBackOff
+```
+
+This behavior is completely normal.
+
+---
+
+# Why This Is a Good Test Scenario
+
+This simple pod is ideal for testing Kubernetes observability and automation because it consistently reproduces a CrashLoopBackOff condition.
+
+It can be used to validate:
+
+- Kubernetes restart behavior
+- Monitoring platforms (e.g., IBM Instana)
+- Alert generation based on restart count or pod status
+- RCA (Root Cause Analysis) agents
+- Automated remediation workflows
+
+An RCA engine should identify:
+
+- Container exited with **Exit Code: 1**
+- Reason: **Application terminated**
+- Kubernetes is repeatedly restarting the container
+- Pod entered **CrashLoopBackOff**
+
+Unlike an **OOMKilled** scenario, increasing CPU or memory limits will **not** resolve this issue because the application itself intentionally exits with a failure code. The application logic must be corrected to stop the CrashLoopBackOff.
+
 ## Method 2: OOMKilled (memory limit crash)
 
 Force the container to exceed its memory limit.
