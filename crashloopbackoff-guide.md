@@ -277,6 +277,12 @@ kubectl get pod crashloop-oom -w
 ```
 Look for `OOMKilled` in the `Reason` field once it starts looping.
 
+<img width="396" height="250" alt="image" src="https://github.com/user-attachments/assets/581e60d4-1eed-4c3c-a9c2-f0bc79385da5" />
+
+<img width="1310" height="223" alt="image" src="https://github.com/user-attachments/assets/6b87afa8-b932-4281-b934-da4eddb0b7d2" />
+
+
+
 ## Method 3: Failing liveness probe
 
 The app runs fine but the liveness probe fails, so kubelet kills and restarts it repeatedly.
