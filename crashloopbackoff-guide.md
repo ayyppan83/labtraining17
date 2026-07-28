@@ -243,6 +243,8 @@ An RCA engine should identify:
 
 Unlike an **OOMKilled** scenario, increasing CPU or memory limits will **not** resolve this issue because the application itself intentionally exits with a failure code. The application logic must be corrected to stop the CrashLoopBackOff.
 
+
+******************************************************************************************************************
 ## Method 2: OOMKilled (memory limit crash)
 
 Force the container to exceed its memory limit.
@@ -281,7 +283,7 @@ Look for `OOMKilled` in the `Reason` field once it starts looping.
 
 <img width="1310" height="223" alt="image" src="https://github.com/user-attachments/assets/6b87afa8-b932-4281-b934-da4eddb0b7d2" />
 
-
+******************************************************************************************************************
 
 ## Method 3: Failing liveness probe
 
@@ -317,7 +319,40 @@ kubectl apply -f crashloop-liveness.yaml
 ```bash
 kubectl get pod crashloop-liveness -w
 ```
+Liveness Probe
 
+A liveness probe periodically checks whether the application is still healthy.
+If it fails repeatedly:
+Kubernetes assumes the application is unhealthy.
+Kubernetes kills the container.
+It starts a new one.
+After multiple restarts, the pod enters CrashLoopBackOff.
+
+Pod Lifecycle
+
+## Pod Lifecycle
+
+```mermaid
+flowchart TD
+    A[Running Container]
+    B[Liveness Probe Executes]
+    C[cat /nonexistent-file]
+    D[Exit Code = 1]
+    E[Probe Failed]
+    F[Kubelet Kills Container]
+    G[Container Restarted]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+    F --> G
+    G --> B
+```
+
+
+******************************************************************************************************************
 ## Method 4: Bad image / missing dependency causing app crash
 
 Use an image whose entrypoint depends on something that doesn't exist (e.g., wrong env var, missing config file).
